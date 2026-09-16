@@ -5,6 +5,7 @@
 """
 import os
 import sys
+import tempfile
 
 from flask import Flask, request, jsonify, render_template
 
@@ -24,6 +25,8 @@ if getattr(sys, 'frozen', False):
 else:
     PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_OUTPUT_DIR = os.path.join(PROJECT_ROOT, 'output')
+UPLOAD_DIR = os.path.join(PROJECT_ROOT, 'output', 'uploads')
+os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 
 def _filter_topics(topics_info):
@@ -52,6 +55,32 @@ def _get_unpack_topics(topics):
 def index():
     """渲染主页面"""
     return render_template('index.html')
+
+
+@app.route('/api/upload', methods=['POST'])
+def upload_bag():
+    """接收上传的 .bag 文件，保存到本地后返回文件信息"""
+    if 'file' not in request.files:
+        return jsonify({'ok': False, 'error': '没有选择文件'}), 400
+
+    f = request.files['file']
+    if not f.filename:
+        return jsonify({'ok': False, 'error': '文件名为空'}), 400
+
+    if not f.filename.endswith('.bag'):
+        return jsonify({'ok': False, 'error': '只支持 .bag 文件'}), 400
+
+    save_path = os.path.join(UPLOAD_DIR, f.filename)
+    f.save(save_path)
+
+    return jsonify({
+        'ok': True,
+        'file': {
+            'name': f.filename,
+            'path': save_path,
+            'size': os.path.getsize(save_path)
+        }
+    })
 
 
 @app.route('/api/scan', methods=['POST'])

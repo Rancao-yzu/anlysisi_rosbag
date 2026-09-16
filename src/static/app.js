@@ -52,6 +52,90 @@
         return (bytes / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
     }
 
+    // ========== 目录浏览器 ==========
+
+    var browseState = {
+        currentPath: '/',
+        hasBagFiles: false
+    };
+
+    function openBrowseModal(startPath) {
+        var modal = $('#browse-modal');
+        modal.style.display = 'flex';
+        browseState.currentPath = startPath || '/';
+        loadBrowseDir(browseState.currentPath);
+    }
+
+    function closeBrowseModal() {
+        $('#browse-modal').style.display = 'none';
+    }
+
+    async function loadBrowseDir(dirPath) {
+        var container = $('#browse-list');
+        container.innerHTML = '<div class="browse-loading">加载中...</div>';
+        $('#browse-current-path').textContent = dirPath;
+        $('#btn-browse-select').disabled = true;
+        $('#browse-bag-hint').textContent = '';
+
+        try {
+            var data = await apiPost('/api/browse', { path: dirPath });
+            browseState.currentPath = data.path;
+            $('#browse-current-path').textContent = data.path;
+            browseState.hasBagFiles = data.bag_files.length > 0;
+
+            container.innerHTML = '';
+
+            if (data.parent) {
+                var parentDiv = document.createElement('div');
+                parentDiv.className = 'browse-item browse-parent';
+                parentDiv.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg><span>.. 返回上级目录</span>';
+                parentDiv.addEventListener('click', function () {
+                    loadBrowseDir(data.parent);
+                });
+                container.appendChild(parentDiv);
+            }
+
+            data.dirs.forEach(function (dir) {
+                var div = document.createElement('div');
+                div.className = 'browse-item browse-dir';
+                div.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg><span>' + escapeHtml(dir) + '</span>';
+                div.addEventListener('click', function () {
+                    loadBrowseDir(data.path + '/' + dir);
+                });
+                container.appendChild(div);
+            });
+
+            if (data.bag_files.length > 0) {
+                $('#btn-browse-select').disabled = false;
+                $('#browse-bag-hint').innerHTML = '<span style="color:#22c55e;">此目录下有 <b>' + data.bag_files.length + '</b> 个 .bag 文件</span>';
+            } else if (data.dirs.length === 0) {
+                container.innerHTML = '<div class="browse-empty">此目录下没有子目录或 .bag 文件</div>';
+            }
+        } catch (err) {
+            container.innerHTML = '<div class="browse-empty">加载失败: ' + escapeHtml(err.message) + '</div>';
+        }
+    }
+
+    $('#btn-browse').addEventListener('click', function () {
+        var currentVal = $('#path-input').value.trim();
+        openBrowseModal(currentVal || '/');
+    });
+
+    $('#btn-browse-close').addEventListener('click', closeBrowseModal);
+    $('#btn-browse-cancel').addEventListener('click', closeBrowseModal);
+
+    $('#browse-modal').addEventListener('click', function (e) {
+        if (e.target === $('#browse-modal')) {
+            closeBrowseModal();
+        }
+    });
+
+    $('#btn-browse-select').addEventListener('click', function () {
+        $('#path-input').value = browseState.currentPath;
+        closeBrowseModal();
+        $('#btn-scan').click();
+    });
+
     // ========== 第一步：扫描路径 ==========
 
     $('#btn-scan').addEventListener('click', async function () {
