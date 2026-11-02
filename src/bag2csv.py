@@ -218,7 +218,11 @@ def deserialize(defs, fields, buf, off=0):
                 off += size
             else:
                 count, off = read_count(arr_len, buf, off)
-                obj[name] = list(struct.unpack_from("<%d%s" % (count, code), buf, off)) if count else []
+                values = struct.unpack_from("<%d%s" % (count, code), buf, off) if count else ()
+                if type_str in ("uint8", "int8"):
+                    obj[name] = bytes(value & 0xFF for value in values)
+                else:
+                    obj[name] = list(values)
                 off += count * size
         elif type_str == "string":
             if arr_len is None:
@@ -256,6 +260,8 @@ def flatten(prefix, value, out):
 
 def fmt_value(value):
     """把值转成 CSV 单元格文本。"""
+    if isinstance(value, bytes):
+        return value.hex()
     if isinstance(value, bool):
         return "1" if value else "0"
     return repr(value) if isinstance(value, float) else str(value)
@@ -268,7 +274,7 @@ def decode_text(raw):
 
 def is_blank(value):
     """判断值是否为 0 或空。"""
-    return value is None or value == "" or value == 0
+    return value is None or value == "" or value == b"" or value == 0
 
 
 def list_topics(bag_path):
@@ -320,21 +326,28 @@ def dump_topic(bag_path, topic, out_path, max_msgs=0, drop_blank=False, on_progr
         on_progress(len(rows))
 
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-    cols = list(rows[0])
+    cols = []
+    seen = set()
+    for row in rows:
+        for col in row:
+            if col not in seen:
+                seen.add(col)
+                cols.append(col)
+    total_cols = len(cols)
     if drop_blank:
         head = rows[:200]
         cols = [c for c in cols if any(not is_blank(row.get(c)) for row in head)]
     with open(out_path, "w", encoding="utf-8", newline="") as f:
         f.write(",".join(cols) + "\n")
         for row in rows:
-            f.write(",".join(fmt_value(row[c]) for c in cols) + "\n")
+            f.write(",".join(fmt_value(row.get(c, "")) for c in cols) + "\n")
 
     return {
         "topic": topic,
         "type": main_type,
         "messages": len(rows),
         "columns": len(cols),
-        "dropped": len(rows[0]) - len(cols),
+        "dropped": total_cols - len(cols),
         "misaligned": misaligned,
         "out_path": out_path,
         "first_time": rows[0]["_bag_time"],
