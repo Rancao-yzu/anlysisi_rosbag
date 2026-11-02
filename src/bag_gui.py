@@ -28,6 +28,11 @@ class Worker(QThread):
 
     def run(self):
         """执行任务。"""
+        # QThread 由 Qt 在 C++ 层创建，不是 Python threading 线程；
+        # 调试时需让 debugpy 识别当前线程，否则断点不会生效。
+        debugpy = sys.modules.get("debugpy")
+        if debugpy is not None and debugpy.is_client_connected():
+            debugpy.debug_this_thread()
         try:
             self.done.emit(self.task(self.progress.emit))
         except BaseException as exc:
@@ -40,7 +45,7 @@ class Window(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("ROS bag 转换工具")
-        self.resize(820, 640)
+        self.resize(680, 720)
         self.busy = False
         self.auto_out = True
         self.topics = []

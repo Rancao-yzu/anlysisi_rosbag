@@ -11,6 +11,9 @@ OP_MSG_DATA = 0x02
 OP_CHUNK = 0x05
 OP_CONNECTION = 0x07
 
+# 相机图像 topic 一律跳过，不解析、不显示
+CAMERA_TYPES = (b"sensor_msgs/Image", b"sensor_msgs/CompressedImage")
+
 BUILTIN = {
     "bool": ("?", 1),
     "int8": ("b", 1),
@@ -73,8 +76,14 @@ def conn_id(header):
     return struct.unpack("<I", header["conn"])[0]
 
 
+def is_camera_conn(conn):
+    """判断连接是否为相机图像。"""
+    return conn.get("type", b"") in CAMERA_TYPES
+
+
 def scan_bag(bag_path):
     """顺序遍历 bag，产出 ("conn", id, 字段) 或 ("msg", id, (secs, nsecs, 数据))。"""
+    ignored = set()
     with open(bag_path, "rb") as f:
         if f.read(len(MAGIC)) != MAGIC:
             raise ValueError("不是 ROS bag v2.0 文件: %s" % bag_path)
@@ -94,11 +103,24 @@ def scan_bag(bag_path):
                     iheader, idata = irec
                     iop = iheader.get("op", b"\x00")[0]
                     if iop == OP_CONNECTION:
-                        yield "conn", conn_id(iheader), parse_kv(idata)
+                        fields = parse_kv(idata)
+                        cid = conn_id(iheader)
+                        if is_camera_conn(fields):
+                            ignored.add(cid)
+                            continue
+                        yield "conn", cid, fields
                     elif iop == OP_MSG_DATA:
-                        yield "msg", conn_id(iheader), struct.unpack("<II", iheader["time"]) + (idata,)
+                        cid = conn_id(iheader)
+                        if cid in ignored:
+                            continue
+                        yield "msg", cid, struct.unpack("<II", iheader["time"]) + (idata,)
             elif op == OP_CONNECTION:
-                yield "conn", conn_id(header), parse_kv(data)
+                fields = parse_kv(data)
+                cid = conn_id(header)
+                if is_camera_conn(fields):
+                    ignored.add(cid)
+                    continue
+                yield "conn", cid, fields
 
 
 def iter_connections(bag_path):
