@@ -3,6 +3,4 @@ devel
 dist
 output
 *.ver
-*.pyc
-__pycache__/
 **/.vscode

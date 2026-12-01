@@ -1,0 +1,245 @@
+#include "core/bag2csv.h"
+
+#include "core/bag_reader.h"
+#include "core/message.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <filesystem>
+#include <stdexcept>
+#include <unordered_map>
+
+namespace bag {
+namespace {
+
+bool isSelected(const std::string& col, const std::set<std::string>& selected) {
+  for (const auto& path : selected) {
+    if (col == path) {
+      return true;
+    }
+    if (col.size() > path.size() && col.compare(0, path.size(), path) == 0) {
+      char next = col[path.size()];
+      if (next == '.' || next == '[') {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+std::vector<std::pair<std::string, TopicInfo>> scanTopics(const std::string& bagPath) {
+  std::vector<std::pair<std::string, TopicInfo>> topics;
+  std::unordered_map<std::string, size_t> index;
+  scanBag(
+      bagPath,
+      [&](uint32_t, const Connection& conn) {
+        if (index.count(conn.topic) != 0) {
+          return;
+        }
+        index.emplace(conn.topic, topics.size());
+        topics.push_back({conn.topic, TopicInfo{conn.type, conn.definition}});
+      },
+      [](uint32_t, uint32_t, uint32_t, const char*, size_t) { return true; });
+  std::sort(topics.begin(), topics.end(),
+            [](const std::pair<std::string, TopicInfo>& a,
+               const std::pair<std::string, TopicInfo>& b) { return a.first < b.first; });
+  return topics;
+}
+
+ConvertStats dumpTopic(const std::string& bagPath, const std::string& topic,
+                       const std::string& outPath, long long maxMsgs, bool dropBlank,
+                       const std::set<std::string>* selected,
+                       const std::function<void(long long)>& onProgress) {
+  std::set<uint32_t> conns;
+  bool firstConn = true;
+  std::string mainType;
+  DefinitionMap definitions;
+  scanBag(
+      bagPath,
+      [&](uint32_t id, const Connection& conn) {
+        if (conn.topic != topic) {
+          return;
+        }
+        conns.insert(id);
+        if (firstConn) {
+          firstConn = false;
+          mainType = conn.type;
+          definitions = parseMessageDefinition(mainType, conn.definition);
+        }
+      },
+      [](uint32_t, uint32_t, uint32_t, const char*, size_t) { return true; });
+
+  if (conns.empty()) {
+    throw std::runtime_error("找不到 topic: " + topic);
+  }
+  if (definitions.empty()) {
+    throw std::runtime_error("connection 中缺少 message_definition");
+  }
+
+  const std::vector<DecodeField> fields = compileFields(definitions, mainType);
+
+  // 第一遍：只收集列名、非空标记和时间范围
+  std::vector<std::string> cols;
+  std::vector<bool> nonblank;
+  std::unordered_map<std::string, size_t> colIndex;
+  long long count = 0;
+  long long misaligned = 0;
+  double firstTime = 0.0;
+  double lastTime = 0.0;
+  bool hasTime = false;
+
+  const EmitFn collect = [&](const std::string& path, const std::string&, bool blank) {
+    auto it = colIndex.find(path);
+    if (it == colIndex.end()) {
+      colIndex.emplace(path, cols.size());
+      cols.push_back(path);
+      nonblank.push_back(!blank);
+    } else if (!blank) {
+      nonblank[it->second] = true;
+    }
+  };
+
+  scanBag(
+      bagPath, [](uint32_t, const Connection&) {},
+      [&](uint32_t id, uint32_t secs, uint32_t nsecs, const char* data, size_t size) {
+        if (conns.count(id) == 0) {
+          return true;
+        }
+        if (!decodeMessage(fields, data, size, collect, false)) {
+          ++misaligned;
+        }
+        ++count;
+        double bagTime = secs + nsecs * 1e-9;
+        if (!hasTime) {
+          firstTime = bagTime;
+          hasTime = true;
+        }
+        lastTime = bagTime;
+        if (onProgress && count % 200 == 0) {
+          onProgress(count);
+        }
+        return !(maxMsgs && count >= maxMsgs);
+      });
+
+  if (count == 0) {
+    throw std::runtime_error("没有解析到消息");
+  }
+  if (onProgress) {
+    onProgress(count);
+  }
+
+  if (selected != nullptr) {
+    std::vector<std::string> filtered;
+    for (const auto& col : cols) {
+      if (isSelected(col, *selected)) {
+        filtered.push_back(col);
+      }
+    }
+    cols.swap(filtered);
+    if (cols.empty()) {
+      throw std::runtime_error("选中的字段没有解析到数据");
+    }
+  }
+  const size_t totalCols = cols.size();
+  if (dropBlank) {
+    std::vector<std::string> kept;
+    kept.reserve(cols.size());
+    for (const auto& col : cols) {
+      auto it = colIndex.find(col);
+      if (it != colIndex.end() && nonblank[it->second]) {
+        kept.push_back(col);
+      }
+    }
+    cols.swap(kept);
+  }
+  const size_t keptCols = cols.size();
+  cols.emplace_back("_bag_time");
+
+  // 第二遍：逐条写入，不保留历史行
+  std::filesystem::path absolute = std::filesystem::absolute(outPath);
+  if (absolute.has_parent_path()) {
+    std::filesystem::create_directories(absolute.parent_path());
+  }
+  FILE* file = std::fopen(outPath.c_str(), "wb");
+  if (file == nullptr) {
+    throw std::runtime_error("无法写入输出文件: " + outPath);
+  }
+  std::setvbuf(file, nullptr, _IOFBF, 1 << 20);
+
+  std::string buffer;
+  buffer.reserve(1 << 20);
+  for (size_t i = 0; i < cols.size(); ++i) {
+    if (i != 0) {
+      buffer.push_back(',');
+    }
+    buffer += cols[i];
+  }
+  buffer.push_back('\n');
+
+  std::unordered_map<std::string, size_t> outIndex;
+  for (size_t i = 0; i + 1 < cols.size(); ++i) {
+    outIndex.emplace(cols[i], i);
+  }
+  std::vector<std::string> row(keptCols);
+  const EmitFn write = [&](const std::string& path, const std::string& text, bool) {
+    auto it = outIndex.find(path);
+    if (it != outIndex.end()) {
+      row[it->second] = text;
+    }
+  };
+
+  long long written = 0;
+  bool writeFailed = false;
+  scanBag(
+      bagPath, [](uint32_t, const Connection&) {},
+      [&](uint32_t id, uint32_t secs, uint32_t nsecs, const char* data, size_t size) {
+        if (conns.count(id) == 0) {
+          return true;
+        }
+        for (auto& cell : row) {
+          cell.clear();
+        }
+        decodeMessage(fields, data, size, write, true);
+        for (const auto& cell : row) {
+          buffer += cell;
+          buffer.push_back(',');
+        }
+        buffer += reprDouble(secs + nsecs * 1e-9);
+        buffer.push_back('\n');
+        ++written;
+        if (buffer.size() >= (8u << 20)) {
+          if (std::fwrite(buffer.data(), 1, buffer.size(), file) != buffer.size()) {
+            writeFailed = true;
+            return false;
+          }
+          buffer.clear();
+        }
+        return !(maxMsgs && written >= maxMsgs);
+      });
+
+  if (!buffer.empty() && std::fwrite(buffer.data(), 1, buffer.size(), file) != buffer.size()) {
+    writeFailed = true;
+  }
+  if (std::fclose(file) != 0) {
+    writeFailed = true;
+  }
+  if (writeFailed) {
+    throw std::runtime_error("写入输出文件失败: " + outPath);
+  }
+
+  ConvertStats stats;
+  stats.topic = topic;
+  stats.type = mainType;
+  stats.outPath = outPath;
+  stats.messages = count;
+  stats.columns = static_cast<long long>(cols.size());
+  stats.dropped = static_cast<long long>(totalCols - keptCols);
+  stats.misaligned = misaligned;
+  stats.firstTime = firstTime;
+  stats.lastTime = lastTime;
+  return stats;
+}
+
+}  // namespace bag
