@@ -5,11 +5,12 @@ import os
 import sys
 import time
 
-from PyQt5.QtCore import QThread, pyqtSignal
+from PyQt5.QtCore import Qt, QThread, pyqtSignal
 from PyQt5.QtWidgets import (
     QApplication, QCheckBox, QFileDialog, QGridLayout, QGroupBox, QHBoxLayout,
     QLabel, QLineEdit, QListWidget, QMainWindow, QMessageBox, QPlainTextEdit,
-    QProgressBar, QPushButton, QSpinBox, QVBoxLayout, QWidget,
+    QProgressBar, QPushButton, QSpinBox, QTreeWidget, QTreeWidgetItem,
+    QVBoxLayout, QWidget,
 )
 
 import bag2csv
@@ -49,6 +50,7 @@ class Window(QMainWindow):
         self.busy = False
         self.auto_out = True
         self.topics = []
+        self.topic_defs = {}
         self.worker = None
         self._build_ui()
 
@@ -72,14 +74,31 @@ class Window(QMainWindow):
         row1.addWidget(self.btn_topics)
         layout.addWidget(box1)
 
-        box2 = QGroupBox("2. 选择 topic")
+        box2 = QGroupBox("2. 选择 topic 与输出字段")
         col2 = QVBoxLayout(box2)
         self.topic_list = QListWidget()
+        self.topic_list.setMaximumHeight(110)
         self.topic_list.currentRowChanged.connect(self.on_topic_selected)
         self.topic_label = QLabel("已选: （尚未选择）")
+        row2 = QHBoxLayout()
+        row2.addWidget(QLabel("输出字段:"))
+        row2.addStretch(1)
+        btn_all = QPushButton("全选")
+        btn_all.clicked.connect(lambda: self.set_all_fields(Qt.Checked))
+        btn_none = QPushButton("全不选")
+        btn_none.clicked.connect(lambda: self.set_all_fields(Qt.Unchecked))
+        row2.addWidget(btn_all)
+        row2.addWidget(btn_none)
+        self.field_tree = QTreeWidget()
+        self.field_tree.setHeaderLabels(["字段", "类型"])
+        self.field_tree.setColumnWidth(0, 200)
+        self.field_tree.itemChanged.connect(self.on_field_item_changed)
+        self._tree_updating = False
         col2.addWidget(self.topic_list)
         col2.addWidget(self.topic_label)
-        layout.addWidget(box2)
+        col2.addLayout(row2)
+        col2.addWidget(self.field_tree, 1)
+        layout.addWidget(box2, 1)
 
         box3 = QGroupBox("3. 输出")
         grid3 = QGridLayout(box3)
@@ -143,8 +162,12 @@ class Window(QMainWindow):
         self.worker.start()
 
     def choose_bag(self):
-        """选择 bag 文件。"""
-        path, _ = QFileDialog.getOpenFileName(self, "选择 bag 文件", "", "ROS bag (*.bag);;所有文件 (*)")
+        """选择 bag 文件，默认打开 ~/.ros 目录。"""
+        start_dir = os.path.expanduser("~/.ros")
+        if not os.path.isdir(start_dir):
+            start_dir = os.path.expanduser("~")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择 bag 文件", start_dir, "ROS bag (*.bag);;所有文件 (*)")
         if path:
             self.bag_edit.setText(path)
             self.load_topics()
@@ -157,18 +180,22 @@ class Window(QMainWindow):
             return
         self.status.setText("读取 topic ...")
         self.log_line("读取连接记录 ...")
-        self.run_worker(lambda _cb: bag2csv.list_topics(bag), self.on_topics)
+        self.run_worker(lambda _cb: bag2csv.scan_topics(bag), self.on_topics)
 
-    def on_topics(self, topics):
-        """填充 topic 列表。"""
-        self.topics = topics
+    def on_topics(self, topic_defs):
+        """填充 topic 列表，并缓存每个 topic 的消息定义。"""
+        self.topic_defs = topic_defs
+        self.topics = sorted((topic, value[0]) for topic, value in topic_defs.items())
         self.topic_list.clear()
-        for topic, msg_type in topics:
+        for topic, msg_type in self.topics:
             self.topic_list.addItem("%s  (%s)" % (topic, msg_type))
-        self.status.setText("共 %d 个 topic" % len(topics))
-        self.log_line("读到 %d 个 topic" % len(topics))
-        if topics:
+        self.status.setText("共 %d 个 topic" % len(self.topics))
+        self.log_line("读到 %d 个 topic" % len(self.topics))
+        if self.topics:
             self.topic_list.setCurrentRow(0)
+        else:
+            self.topic_label.setText("已选: （尚未选择）")
+            self.field_tree.clear()
 
     def current_topic(self):
         """返回当前选中的 topic。"""
@@ -181,7 +208,85 @@ class Window(QMainWindow):
             topic, msg_type = self.topics[row]
             self.topic_label.setText("已选: %s" % topic)
             self.log_line("选中 %s (%s)" % (topic, msg_type))
+            self.show_structure(topic, msg_type)
             self.refresh_out()
+
+    def show_structure(self, topic, msg_type):
+        """按消息定义填充字段选择树，默认全部勾选。"""
+        self.field_tree.clear()
+        entry = self.topic_defs.get(topic)
+        if not entry:
+            return
+        try:
+            defs = bag2csv.parse_message_definition(msg_type, entry[1])
+            nodes = bag2csv.build_field_tree(defs, msg_type)
+        except ValueError as exc:
+            self.log_line("结构解析失败: %s" % exc)
+            return
+        self._tree_updating = True
+        for node in nodes:
+            self.add_field_item(self.field_tree.invisibleRootItem(), node)
+        self.field_tree.expandAll()
+        self._tree_updating = False
+        self.log_line("数据结构 %s，%d 个字段" % (msg_type, len(nodes)))
+
+    def add_field_item(self, parent, node):
+        """递归添加字段节点；有子字段的节点参与三态勾选。"""
+        item = QTreeWidgetItem([node["name"], node["decl"]])
+        flags = Qt.ItemIsEnabled | Qt.ItemIsUserCheckable
+        if node["children"] is not None:
+            flags |= Qt.ItemIsAutoTristate
+        item.setFlags(flags)
+        item.setCheckState(0, Qt.Checked)
+        item.setData(0, Qt.UserRole, node["name"])
+        parent.addChild(item)
+        for child in node["children"] or []:
+            self.add_field_item(item, child)
+
+    def on_field_item_changed(self, item, _column):
+        """父节点勾选变化时同步到所有子字段。"""
+        state = item.checkState(0)
+        # 子节点变化导致父节点自动变为“部分选中”，此时不能再往下传播
+        if self._tree_updating or state == Qt.PartiallyChecked:
+            return
+        self._tree_updating = True
+        for i in range(item.childCount()):
+            self.set_subtree_check(item.child(i), state)
+        self._tree_updating = False
+
+    def set_subtree_check(self, item, state):
+        """递归设置子字段勾选状态。"""
+        item.setCheckState(0, state)
+        for i in range(item.childCount()):
+            self.set_subtree_check(item.child(i), state)
+
+    def set_all_fields(self, state):
+        """全选 / 全不选所有输出字段。"""
+        self._tree_updating = True
+        for i in range(self.field_tree.topLevelItemCount()):
+            self.set_subtree_check(self.field_tree.topLevelItem(i), state)
+        self._tree_updating = False
+
+    def selected_fields(self):
+        """收集勾选的字段路径；结构树为空时返回 None 表示全部输出。"""
+        if self.field_tree.topLevelItemCount() == 0:
+            return None
+        paths = set()
+
+        def walk(item, prefix):
+            name = item.data(0, Qt.UserRole)
+            path = "%s.%s" % (prefix, name) if prefix else name
+            if item.childCount() == 0:
+                if item.checkState(0) == Qt.Checked:
+                    paths.add(path)
+            else:
+                for i in range(item.childCount()):
+                    walk(item.child(i), path)
+
+        root = self.field_tree.invisibleRootItem()
+        for i in range(root.childCount()):
+            walk(root.child(i), "")
+        return paths
 
     def refresh_out(self):
         """自动生成输出路径（用户手动改过则不再覆盖）。"""
@@ -191,8 +296,11 @@ class Window(QMainWindow):
         if not topic:
             self.out_edit.clear()
             return
-        name = topic.strip("/").replace("/", "_")
         bag = self.bag_edit.text().strip()
+        bag_name = os.path.splitext(os.path.basename(bag))[0] if bag else ""
+        topic_name = topic.strip("/").split("/")[-1]
+        # 默认文件名 = bag 文件名 + topic 最后一段
+        name = "_".join(part for part in (bag_name, topic_name) if part)
         base = os.path.dirname(os.path.abspath(bag)) if bag else os.getcwd()
         self.out_edit.setText(os.path.join(base, "%s.csv" % name))
 
@@ -222,14 +330,20 @@ class Window(QMainWindow):
         if not out:
             QMessageBox.warning(self, "提示", "请填写输出文件路径")
             return
+        selected = self.selected_fields()
+        if selected is not None and not selected:
+            QMessageBox.warning(self, "提示", "请至少勾选一个输出字段")
+            return
 
         limit = self.max_spin.value()
         drop = self.drop_box.isChecked()
         self.status.setText("转换中 ...")
-        self.log_line("转换 %s -> %s" % (topic, out))
+        self.log_line("转换 %s -> %s（选中 %s 列）" % (
+            topic, out, "全部" if selected is None else len(selected)))
         self.run_worker(
             lambda cb: bag2csv.dump_topic(
-                bag, topic, out, max_msgs=limit, drop_blank=drop, on_progress=cb),
+                bag, topic, out, max_msgs=limit, drop_blank=drop,
+                on_progress=cb, selected=selected),
             self.on_converted)
 
     def on_converted(self, stats):

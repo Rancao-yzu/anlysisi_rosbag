@@ -188,6 +188,40 @@ def resolve(defs, type_str):
     raise ValueError("找不到消息定义: %s" % type_str)
 
 
+def is_builtin_type(type_str):
+    """判断是否为无需展开的基础类型。"""
+    return type_str in BUILTIN or type_str in ("string", "time", "duration")
+
+
+def resolve_name(defs, type_str):
+    """按全名或末段名找到类型全名；找不到返回 None。"""
+    if type_str in defs:
+        return type_str
+    for name in defs:
+        if name.split("/")[-1] == type_str:
+            return name
+    return None
+
+
+def build_field_tree(defs, type_name, seen=()):
+    """按消息定义展开字段树，返回 [{decl, name, children}]，children 为 None 表示叶子。
+
+    数组（含自定义消息数组）不展开，作为整体参与选择；否则列名里的下标无法与字段路径对应。
+    """
+    nodes = []
+    for type_str, arr_len, name in defs[type_name]:
+        if arr_len is None:
+            decl = type_str
+        else:
+            decl = "%s[%s]" % (type_str, "" if arr_len == -1 else arr_len)
+        children = None
+        full = None if is_builtin_type(type_str) else resolve_name(defs, type_str)
+        if full is not None and full not in seen and arr_len is None:
+            children = build_field_tree(defs, full, seen + (full,))
+        nodes.append({"decl": decl, "name": name, "children": children})
+    return nodes
+
+
 def read_string(buf, off):
     """读一个 string，返回 (字符串, 新偏移)。"""
     size = struct.unpack_from("<I", buf, off)[0]
@@ -277,16 +311,39 @@ def is_blank(value):
     return value is None or value == "" or value == b"" or value == 0
 
 
-def list_topics(bag_path):
-    """返回 [(topic, 消息类型)]。"""
+def scan_topics(bag_path):
+    """返回 {topic: (消息类型, message_definition 文本)}。"""
     topics = {}
     for _, conn in iter_connections(bag_path):
-        topics[decode_text(conn.get("topic", b""))] = decode_text(conn.get("type", b""))
-    return sorted(topics.items())
+        topic = decode_text(conn.get("topic", b""))
+        if topic not in topics:
+            topics[topic] = (
+                decode_text(conn.get("type", b"")),
+                decode_text(conn.get("message_definition", b"")))
+    return topics
 
 
-def dump_topic(bag_path, topic, out_path, max_msgs=0, drop_blank=False, on_progress=None):
-    """解析 topic 并写成 CSV，返回统计信息 dict。"""
+def list_topics(bag_path):
+    """返回 [(topic, 消息类型)]。"""
+    topics = scan_topics(bag_path)
+    return sorted((topic, value[0]) for topic, value in topics.items())
+
+
+def is_selected(col, selected):
+    """判断扁平化后的列是否属于选中的字段路径。"""
+    for path in selected:
+        if col == path or col.startswith(path + ".") or col.startswith(path + "["):
+            return True
+    return False
+
+
+def dump_topic(bag_path, topic, out_path, max_msgs=0, drop_blank=False, on_progress=None,
+               selected=None):
+    """解析 topic 并写成 CSV；selected 为选中的字段路径集合，None 表示全部输出。
+
+    分两遍扫描：第一遍收集列名与时间范围，第二遍逐条写入。
+    避免把所有消息的扁平化结果同时留在内存里（宽消息会占用数 GB）。
+    """
     conns = set()
     definitions = {}
     main_type = None
@@ -304,8 +361,13 @@ def dump_topic(bag_path, topic, out_path, max_msgs=0, drop_blank=False, on_progr
     if not definitions:
         raise ValueError("connection 中缺少 message_definition")
 
-    rows = []
+    # 第一遍：只收集列名、非空标记和时间范围
+    cols = []
+    seen = set()
+    nonblank = {}
+    count = 0
     misaligned = 0
+    first_time = last_time = None
     for cid, (secs, nsecs, raw) in iter_messages(bag_path):
         if cid not in conns:
             continue
@@ -313,43 +375,63 @@ def dump_topic(bag_path, topic, out_path, max_msgs=0, drop_blank=False, on_progr
         misaligned += off != len(raw)
         row = {}
         flatten("", msg, row)
-        row["_bag_time"] = secs + nsecs * 1e-9
-        rows.append(row)
-        if on_progress and len(rows) % 200 == 0:
-            on_progress(len(rows))
-        if max_msgs and len(rows) >= max_msgs:
-            break
-
-    if not rows:
-        raise ValueError("没有解析到消息")
-    if on_progress:
-        on_progress(len(rows))
-
-    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-    cols = []
-    seen = set()
-    for row in rows:
-        for col in row:
+        for col, value in row.items():
             if col not in seen:
                 seen.add(col)
                 cols.append(col)
+                nonblank[col] = False
+            if not is_blank(value):
+                nonblank[col] = True
+        count += 1
+        bag_time = secs + nsecs * 1e-9
+        if first_time is None:
+            first_time = bag_time
+        last_time = bag_time
+        if on_progress and count % 200 == 0:
+            on_progress(count)
+        if max_msgs and count >= max_msgs:
+            break
+
+    if not count:
+        raise ValueError("没有解析到消息")
+    if on_progress:
+        on_progress(count)
+
+    if selected is not None:
+        cols = [c for c in cols if is_selected(c, selected)]
+        if not cols:
+            raise ValueError("选中的字段没有解析到数据")
     total_cols = len(cols)
     if drop_blank:
-        head = rows[:200]
-        cols = [c for c in cols if any(not is_blank(row.get(c)) for row in head)]
+        cols = [c for c in cols if nonblank.get(c, False)]
+    kept = len(cols)
+    cols.append("_bag_time")
+
+    # 第二遍：逐条写入，不保留历史行
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     with open(out_path, "w", encoding="utf-8", newline="") as f:
         f.write(",".join(cols) + "\n")
-        for row in rows:
+        written = 0
+        for cid, (secs, nsecs, raw) in iter_messages(bag_path):
+            if cid not in conns:
+                continue
+            msg, _off = deserialize(definitions, definitions[main_type], raw)
+            row = {}
+            flatten("", msg, row)
+            row["_bag_time"] = secs + nsecs * 1e-9
             f.write(",".join(fmt_value(row.get(c, "")) for c in cols) + "\n")
+            written += 1
+            if max_msgs and written >= max_msgs:
+                break
 
     return {
         "topic": topic,
         "type": main_type,
-        "messages": len(rows),
+        "messages": count,
         "columns": len(cols),
-        "dropped": total_cols - len(cols),
+        "dropped": total_cols - kept,
         "misaligned": misaligned,
         "out_path": out_path,
-        "first_time": rows[0]["_bag_time"],
-        "last_time": rows[-1]["_bag_time"],
+        "first_time": first_time,
+        "last_time": last_time,
     }
