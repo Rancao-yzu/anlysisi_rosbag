@@ -1,3 +1,23 @@
+// 消息定义与反序列化层。
+//
+// 一个 topic 的 message_definition 文本长这样：
+//
+//   int32 seq
+//   Header header
+//   float64[3] position
+//   ================================================================================
+//   MSG: std_msgs/Header
+//   uint32 seq
+//   time stamp
+//   string frame_id
+//
+// 第一段是主类型自身的字段，之后每个 "MSG: 类型名" 段是依赖类型的定义。
+// 本文件把这段文本解析成字段表，再按字段表把消息字节流反序列化、
+// 并把嵌套结构“摊平”成一列一个值的扁平形式（a.b、a[0].c 这种路径）。
+//
+// 生成的列名和单元格文本与原来的 Python 版逐字节一致，因此浮点格式
+// 必须复刻 Python 的 repr()（见 reprDouble）。
+
 #include "core/message.h"
 
 #include <QByteArray>
@@ -14,6 +34,7 @@ namespace {
 
 constexpr const char* kWhitespace = " \t\r\f\v";
 
+/// 去掉首尾空白。
 std::string trim(const std::string& text) {
   size_t begin = text.find_first_not_of(kWhitespace);
   if (begin == std::string::npos) {
@@ -23,6 +44,7 @@ std::string trim(const std::string& text) {
   return text.substr(begin, end - begin + 1);
 }
 
+/// 类型名 → 基础类型枚举；不是基础类型就当作自定义消息（TypeCode::Message）。
 TypeCode codeOf(const std::string& type) {
   if (type == "bool") return TypeCode::Bool;
   if (type == "int8") return TypeCode::Int8;
@@ -41,10 +63,12 @@ TypeCode codeOf(const std::string& type) {
   return TypeCode::Message;
 }
 
-/// 解析一行 .msg；常量行或空行返回 false。
+/// 解析一行 .msg（如 "float64[3] position  # 注释"）；
+/// 空行、注释行、常量行（NAME=value）返回 false。
 bool parseFieldLine(const std::string& raw, FieldSpec& out) {
   std::string line = raw.substr(0, raw.find('#'));
   line = trim(line);
+  // 按空白切成 tokens：tokens[0] 是类型，tokens[1] 是字段名
   std::vector<std::string> tokens;
   size_t pos = 0;
   while (pos < line.size()) {
@@ -62,6 +86,7 @@ bool parseFieldLine(const std::string& raw, FieldSpec& out) {
   if (tokens.size() < 2 || tokens[1].find('=') != std::string::npos) {
     return false;
   }
+  // 类型可能是 "float64[3]"（定长数组）或 "float64[]"（变长数组）
   std::string type = tokens[0];
   int arrayLen = kNotArray;
   if (!type.empty() && type.back() == ']') {
@@ -91,6 +116,8 @@ std::vector<FieldSpec> parseFields(const std::vector<std::string>& lines) {
   return fields;
 }
 
+/// 在消息字节流上顺序读取的游标。越界访问会抛异常，
+/// 这样“定义与数据不匹配”的 bag 会直接报错而不是读到脏数据。
 struct Cursor {
   const char* base;
   size_t size;
@@ -179,6 +206,7 @@ std::string decodeText(const char* data, size_t size) {
   return out;
 }
 
+/// 读数组元素个数：定长数组直接用定义里的长度，变长数组从数据流读 4 字节。
 int readCount(Cursor& cur, int arrayLen) {
   if (arrayLen >= 0) {
     return arrayLen;
@@ -189,6 +217,8 @@ int readCount(Cursor& cur, int arrayLen) {
 void decodeFields(const std::vector<DecodeField>& fields, Cursor& cur, const std::string& prefix,
                   bool withText, const EmitFn& sink);
 
+/// 读一个标量，转成 CSV 单元格文本并回调 sink。
+/// blank 表示“这个值是否为 0 / 空”，用于“不输出全 0 列”的过滤。
 void emitScalar(Cursor& cur, TypeCode code, const std::string& path, bool withText,
                 const EmitFn& sink) {
   bool blank = false;
@@ -266,6 +296,8 @@ void emitScalar(Cursor& cur, TypeCode code, const std::string& path, bool withTe
   sink(path, text, blank);
 }
 
+/// 按编译好的字段树递归读取一条消息，每个叶子字段调用一次 sink。
+/// path 是扁平化后的列名；withText 为 false 时只统计非空标记（第一遍扫描用）。
 void decodeFields(const std::vector<DecodeField>& fields, Cursor& cur, const std::string& prefix,
                   bool withText, const EmitFn& sink) {
   for (const auto& field : fields) {
@@ -287,6 +319,7 @@ void decodeFields(const std::vector<DecodeField>& fields, Cursor& cur, const std
         break;
       }
       case TypeCode::String:
+        // 字符串在数据里是 [4 字节长度][UTF-8 字节]，没有结尾 '\0'
         if (field.arrayLen == kNotArray) {
           uint32_t length = cur.read<uint32_t>();
           size_t take = std::min<size_t>(length, cur.left());
@@ -305,6 +338,7 @@ void decodeFields(const std::vector<DecodeField>& fields, Cursor& cur, const std
         }
         break;
       case TypeCode::Message:
+        // 嵌套消息：普通字段递归展开成 a.b；数组则展开成 a[0].b、a[1].b ...（定长和变长都展开）
         if (field.arrayLen == kNotArray) {
           decodeFields(field.children, cur, path, withText, sink);
         } else {
@@ -318,6 +352,8 @@ void decodeFields(const std::vector<DecodeField>& fields, Cursor& cur, const std
         if (field.arrayLen == kNotArray) {
           emitScalar(cur, field.code, path, withText, sink);
         } else if (field.code == TypeCode::UInt8 || field.code == TypeCode::Int8) {
+          // uint8[] / int8[] 通常是二进制负载（点云、图像、原始包），
+          // 展开成上千列没有意义，整段输出成一列十六进制字符串。
           int count = readCount(cur, field.arrayLen);
           size_t byteCount = static_cast<size_t>(count);
           cur.need(byteCount);
@@ -337,7 +373,9 @@ void decodeFields(const std::vector<DecodeField>& fields, Cursor& cur, const std
 
 }  // namespace
 
+/// 把 message_definition 文本拆成 [{类型名, 字段列表}]，第一项是主类型。
 DefinitionMap parseMessageDefinition(const std::string& mainType, const std::string& text) {
+  // 先统一换行，后面按 '\n' 切分行就不会出现空行差异
   std::string normalized;
   normalized.reserve(text.size());
   for (size_t i = 0; i < text.size(); ++i) {
@@ -347,6 +385,7 @@ DefinitionMap parseMessageDefinition(const std::string& mainType, const std::str
     normalized.push_back(text[i]);
   }
 
+  // 用 10 个及以上的 '=' 把文本切成若干段，每段对应一个类型
   std::vector<std::vector<std::string>> sections(1);
   size_t pos = 0;
   while (pos <= normalized.size()) {
@@ -366,6 +405,7 @@ DefinitionMap parseMessageDefinition(const std::string& mainType, const std::str
 
   DefinitionMap defs;
   defs.push_back({mainType, parseFields(sections[0])});
+  // 后续每段第一行是 "MSG: 包名/类型名"，剩下的是它的字段
   for (size_t s = 1; s < sections.size(); ++s) {
     std::vector<std::string> lines;
     for (const auto& line : sections[s]) {
@@ -398,6 +438,7 @@ DefinitionMap parseMessageDefinition(const std::string& mainType, const std::str
   return defs;
 }
 
+/// 按全名找类型定义；找不到再按末段名匹配（"Header" 能匹配 "std_msgs/Header"）。
 const std::vector<FieldSpec>& resolve(const DefinitionMap& defs, const std::string& type) {
   for (const auto& def : defs) {
     if (def.name == type) {
@@ -415,6 +456,7 @@ const std::vector<FieldSpec>& resolve(const DefinitionMap& defs, const std::stri
   throw std::runtime_error("找不到消息定义: " + type);
 }
 
+/// 与 resolve 相同，但返回类型全名；找不到返回空串。
 std::string resolveName(const DefinitionMap& defs, const std::string& type) {
   for (const auto& def : defs) {
     if (def.name == type) {
@@ -436,6 +478,8 @@ bool isBuiltinType(const std::string& type) {
   return codeOf(type) != TypeCode::Message;
 }
 
+/// 展开成界面用的字段树。数组不展开（下标无法预知），作为整体参与勾选；
+/// seen 记录当前递归路径上已展开的类型，避免自引用消息无限递归。
 std::vector<FieldNode> buildFieldTree(const DefinitionMap& defs, const std::string& typeName,
                                       std::vector<std::string> seen) {
   std::vector<FieldNode> nodes;
@@ -462,6 +506,8 @@ std::vector<FieldNode> buildFieldTree(const DefinitionMap& defs, const std::stri
   return nodes;
 }
 
+/// 把定义编译成“解码树”，类型名的查找只在这里做一次。
+/// 之后每条消息都直接按树读取，避免逐条消息重复做字符串比较。
 std::vector<DecodeField> compileFields(const DefinitionMap& defs, const std::string& typeName) {
   std::vector<DecodeField> out;
   for (const auto& field : resolve(defs, typeName)) {
@@ -477,6 +523,8 @@ std::vector<DecodeField> compileFields(const DefinitionMap& defs, const std::str
   return out;
 }
 
+/// 解析一条消息。返回值表示读取的字节数是否正好等于数据长度
+/// （false 说明消息定义和实际数据对不上，调用方据此统计“不匹配”条数）。
 bool decodeMessage(const std::vector<DecodeField>& fields, const char* data, size_t size,
                    const EmitFn& sink, bool withText) {
   Cursor cur{data, size};
@@ -484,6 +532,13 @@ bool decodeMessage(const std::vector<DecodeField>& fields, const char* data, siz
   return cur.off == cur.size;
 }
 
+/// 把 double 格式化成与 Python repr() 完全一致的文本。
+///
+/// 规则（Python 3 的 float_repr_style='short'）：
+///   - 取能精确回转成同一个 double 的最短十进制数字；
+///   - 十进制指数在 [-4, 16) 范围内写成定点，如 0.1、1234.0、1e15；
+///   - 超出范围写科学计数法，指数至少两位，如 1e+16、1e-05；
+///   - 整数一定带 ".0"，负零写 "-0.0"。
 std::string reprDouble(double value) {
   if (std::isnan(value)) {
     return "nan";
@@ -509,6 +564,8 @@ std::string reprDouble(double value) {
       expMark ? std::string(text, static_cast<size_t>(expMark - text)) : std::string(text);
   int exponent10 = expMark ? std::atoi(expMark + 1) : 0;
 
+  // 先拆成“纯数字串 digits” + “小数点位置 decpt”的形式，后面排版就不用再管 '.' 和 'e'。
+  // 例如 "1.234e-05" → digits="1234", pointPos=1, exponent10=-5, decpt=-4。
   std::string digits;
   digits.reserve(mantissa.size());
   int pointPos = static_cast<int>(mantissa.size());
@@ -521,19 +578,23 @@ std::string reprDouble(double value) {
   }
   int decpt = pointPos + exponent10;
 
+  // 去掉前导 0（如 "0.001" 的 0），decpt 同步左移
   size_t lead = digits.find_first_not_of('0');
   if (lead == std::string::npos) {
     return negative ? "-0.0" : "0.0";
   }
   digits.erase(0, lead);
   decpt -= static_cast<int>(lead);
+  // 去掉尾随 0（如 "100.000" 的 .000）
   while (digits.size() > 1 && digits.back() == '0') {
     digits.pop_back();
   }
+  // exponent 是科学计数法里的指数：digits[0] 对应 10^exponent
   const int exponent = decpt - 1;
 
   std::string out;
   if (exponent < -4 || exponent >= 16) {
+    // 科学计数法：d.ddde+XX
     out.push_back(digits[0]);
     if (digits.size() > 1) {
       out.push_back('.');
@@ -548,6 +609,7 @@ std::string reprDouble(double value) {
     }
     out.append(expText);
   } else if (exponent >= 0) {
+    // 定点且整数部分至少一位：必要时补 0，整数后面补 ".0"
     size_t intDigits = static_cast<size_t>(exponent) + 1;
     if (digits.size() <= intDigits) {
       out = digits + std::string(intDigits - digits.size(), '0') + ".0";
@@ -555,6 +617,7 @@ std::string reprDouble(double value) {
       out = digits.substr(0, intDigits) + "." + digits.substr(intDigits);
     }
   } else {
+    // 定点小数：0.00ddd
     out = "0." + std::string(static_cast<size_t>(-exponent - 1), '0') + digits;
   }
   return negative ? "-" + out : out;

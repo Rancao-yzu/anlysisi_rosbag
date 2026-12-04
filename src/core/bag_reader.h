@@ -15,7 +15,7 @@ struct Connection {
 };
 
 using ConnectionCallback = std::function<void(uint32_t id, const Connection& conn)>;
-/// 返回 false 表示停止扫描。
+/// 返回 false 表示停止扫描；data/size 指向已解压的消息字节（不要保存指针）。
 using MessageCallback =
     std::function<bool(uint32_t id, uint32_t secs, uint32_t nsecs, const char* data, size_t size)>;
 

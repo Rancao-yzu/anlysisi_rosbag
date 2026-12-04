@@ -16,14 +16,14 @@ enum class TypeCode {
 };
 
 struct FieldSpec {
-  std::string type;
-  std::string name;
-  int arrayLen = kNotArray;
-  TypeCode code = TypeCode::Message;
+  std::string type;             // 原始类型名，如 "float64"、"std_msgs/Header"
+  std::string name;             // 字段名
+  int arrayLen = kNotArray;     // kNotArray 非数组，-1 变长，>=0 定长
+  TypeCode code = TypeCode::Message;  // 预处理后的类型，避免解码时反复比较字符串
 };
 
 struct Definition {
-  std::string name;
+  std::string name;                 // 类型全名，如 std_msgs/Header
   std::vector<FieldSpec> fields;
 };
 
@@ -42,8 +42,8 @@ bool isBuiltinType(const std::string& type);
 
 /// 界面用的字段树节点；有子节点的节点参与三态勾选。
 struct FieldNode {
-  std::string decl;
-  std::string name;
+  std::string decl;   // 显示在“类型”列，如 "float64[3]"
+  std::string name;   // 字段名
   bool hasChildren = false;
   std::vector<FieldNode> children;
 };
@@ -53,10 +53,10 @@ std::vector<FieldNode> buildFieldTree(const DefinitionMap& defs, const std::stri
 
 /// 预编译后的解码树，避免每条消息重复做类型名查找。
 struct DecodeField {
-  std::string name;
-  int arrayLen = kNotArray;
+  std::string name;             // 字段名
+  int arrayLen = kNotArray;     // 数组信息，含义同 FieldSpec
   TypeCode code = TypeCode::Message;
-  std::vector<DecodeField> children;
+  std::vector<DecodeField> children;  // 仅自定义消息类型有
 };
 
 std::vector<DecodeField> compileFields(const DefinitionMap& defs, const std::string& typeName);

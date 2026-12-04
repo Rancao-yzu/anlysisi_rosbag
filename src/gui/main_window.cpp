@@ -1,3 +1,11 @@
+// 主窗口实现。界面分左右两列：
+//   左列：1. bag 文件 → 2. 选择 topic → 4. 输出 → 5. 转换 / 日志
+//   右列：3. 输出字段（字段勾选树，占满整个右侧高度）
+//
+// 线程模型：解析 bag 可能很慢，所有耗时操作都放进 Worker（QThread）里跑，
+// 结果通过信号回到界面线程。Worker 里的 lambda 因此不能直接碰控件，
+// 只能通过回调发进度、出错则由信号转成 onError。
+
 #include "gui/main_window.h"
 
 #include <QCheckBox>
@@ -31,6 +39,7 @@
 Worker::Worker(Task task, QObject* parent) : QThread(parent), task_(std::move(task)) {}
 
 void Worker::run() {
+  // 在子线程里执行任务；异常不能穿过线程边界，统一转成 failed 信号
   try {
     QVariant result = task_([this](int count) { emit progress(count); });
     emit done(result);
@@ -50,6 +59,7 @@ MainWindow::MainWindow() {
 void MainWindow::buildUi() {
   auto* root = new QWidget();
   setCentralWidget(root);
+  // 外层左右分栏，两列等宽
   auto* layout = new QHBoxLayout(root);
   layout->setSpacing(8);
   auto* left = new QVBoxLayout();
@@ -145,6 +155,7 @@ void MainWindow::logLine(const QString& text) {
 
 void MainWindow::setBusy(bool busy) {
   busy_ = busy;
+  // 忙碌时禁用按钮，并把进度条切成“不确定”样式（0,0 表示来回滚动）
   btnConvert_->setEnabled(!busy);
   btnTopics_->setEnabled(!busy);
   if (busy) {
@@ -154,6 +165,7 @@ void MainWindow::setBusy(bool busy) {
   }
 }
 
+/// 启动后台线程。task 在子线程执行，onDone 在界面线程被调用。
 void MainWindow::runWorker(Worker::Task task, const std::function<void(const QVariant&)>& onDone) {
   setBusy(true);
   worker_ = new Worker(std::move(task), this);
@@ -181,6 +193,7 @@ void MainWindow::chooseBag() {
   }
 }
 
+/// 读取 topic 列表（在后台线程扫连接记录），结果存成 {topic: [类型, 定义字节]}。
 void MainWindow::loadTopics() {
   const QString bag = bagEdit_->text().trimmed();
   if (!QFileInfo(bag).isFile()) {
@@ -246,6 +259,7 @@ void MainWindow::onTopicSelected(int row) {
   refreshOut();
 }
 
+/// 用消息定义把字段树填满，默认全部勾选。
 void MainWindow::showStructure(const QString& topic, const QString& type) {
   fieldTree_->clear();
   auto it = topicDefs_.constFind(topic);
@@ -274,6 +288,8 @@ void MainWindow::addFieldItem(QTreeWidgetItem* parent, const bag::FieldNode& nod
   auto* item = new QTreeWidgetItem(parent);
   item->setText(0, QString::fromStdString(node.name));
   item->setText(1, QString::fromStdString(node.decl));
+  // 有子字段的节点加 AutoTristate：子项全选/全不选时自动变勾选/不勾选，
+  // 部分选中时自动显示横杠。
   Qt::ItemFlags flags = Qt::ItemIsEnabled | Qt::ItemIsUserCheckable;
   if (node.hasChildren) {
     flags |= Qt::ItemIsAutoTristate;
@@ -314,6 +330,8 @@ void MainWindow::setAllFields(Qt::CheckState state) {
   treeUpdating_ = false;
 }
 
+/// 收集勾选字段的路径（如 "header.stamp.secs"）。
+/// 返回 false 表示字段树为空（此时按“全部输出”处理）。
 bool MainWindow::selectedFields(std::set<std::string>& out) const {
   if (fieldTree_->topLevelItemCount() == 0) {
     return false;
@@ -341,6 +359,8 @@ bool MainWindow::selectedFields(std::set<std::string>& out) const {
   return true;
 }
 
+/// 自动生成默认输出路径：<bag 所在目录>/<bag 名>_<topic 最后一段>.csv。
+/// 用户手动改过路径后（autoOut_=false）就不再覆盖。
 void MainWindow::refreshOut() {
   if (!autoOut_) {
     return;
@@ -379,6 +399,7 @@ void MainWindow::chooseOut() {
   }
 }
 
+/// 校验参数后启动后台转换。
 void MainWindow::convert() {
   const QString bag = bagEdit_->text().trimmed();
   const QString topic = currentTopic();

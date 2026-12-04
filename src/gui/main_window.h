@@ -76,12 +76,12 @@ class MainWindow : public QMainWindow {
   void onConverted(const QVariantMap& stats);
   void onError(const QString& message);
 
-  bool busy_ = false;
-  bool autoOut_ = true;
-  bool treeUpdating_ = false;
+  bool busy_ = false;        // 是否有后台任务在跑
+  bool autoOut_ = true;      // 输出路径是否仍自动跟随 bag/topic
+  bool treeUpdating_ = false;  // 程序批量改勾选状态时，忽略 itemChanged 回调
   std::vector<std::pair<QString, QString>> topics_;  // (topic, 消息类型)
   QVariantHash topicDefs_;                           // topic -> [类型, 定义]
-  QPointer<Worker> worker_;
+  QPointer<Worker> worker_;  // 当前后台线程
 
   QLineEdit* bagEdit_ = nullptr;
   QPushButton* btnTopics_ = nullptr;
