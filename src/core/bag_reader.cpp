@@ -14,10 +14,22 @@
 
 #include <bzlib.h>
 #include <lz4frame.h>
+
+#ifdef _WIN32
+// Windows 用 CreateFileMapping 做等效的文件映射；NOMINMAX 防止 windows.h 的 min/max 宏污染标准库。
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <cstring>
 #include <set>
@@ -242,10 +254,59 @@ std::string decompressChunk(const Header& header, const char* data, size_t size)
   throw std::runtime_error("不支持的压缩格式: " + header.compression);
 }
 
-/// 用 mmap 把整个 bag 映射进地址空间：读大文件时不用 read() 拷贝，也不占额外内存。
+#ifdef _WIN32
+/// 界面传来的路径是 UTF-8（QString::toStdString），CreateFileW 需要 UTF-16。
+std::wstring utf8ToWide(const std::string& text) {
+  if (text.empty()) {
+    return std::wstring();
+  }
+  int len = ::MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
+                                  nullptr, 0);
+  if (len <= 0) {
+    return std::wstring();
+  }
+  std::wstring wide(static_cast<size_t>(len), L'\0');
+  ::MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), &wide[0], len);
+  return wide;
+}
+#endif
+
+/// 把整个 bag 映射进地址空间：读大文件时不用 read() 拷贝，也不占额外内存。
+/// Windows 用 CreateFileMapping/MapViewOfFile，其他平台用 mmap。
 class MappedFile {
  public:
   explicit MappedFile(const std::string& path) {
+#ifdef _WIN32
+    file_ = ::CreateFileW(utf8ToWide(path).c_str(), GENERIC_READ, FILE_SHARE_READ,
+                          nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file_ == INVALID_HANDLE_VALUE) {
+      throw std::runtime_error("无法打开 bag 文件: " + path);
+    }
+    LARGE_INTEGER fileSize{};
+    if (!::GetFileSizeEx(file_, &fileSize)) {
+      ::CloseHandle(file_);
+      file_ = INVALID_HANDLE_VALUE;
+      throw std::runtime_error("无法读取 bag 文件: " + path);
+    }
+    size_ = static_cast<size_t>(fileSize.QuadPart);
+    if (size_ > 0) {
+      mapping_ = ::CreateFileMappingW(file_, nullptr, PAGE_READONLY, 0, 0, nullptr);
+      if (mapping_ == nullptr) {
+        ::CloseHandle(file_);
+        file_ = INVALID_HANDLE_VALUE;
+        throw std::runtime_error("无法映射 bag 文件: " + path);
+      }
+      void* ptr = ::MapViewOfFile(mapping_, FILE_MAP_READ, 0, 0, 0);
+      if (ptr == nullptr) {
+        ::CloseHandle(mapping_);
+        ::CloseHandle(file_);
+        mapping_ = nullptr;
+        file_ = INVALID_HANDLE_VALUE;
+        throw std::runtime_error("无法映射 bag 文件: " + path);
+      }
+      data_ = static_cast<const char*>(ptr);
+    }
+#else
     fd_ = ::open(path.c_str(), O_RDONLY);
     if (fd_ < 0) {
       throw std::runtime_error("无法打开 bag 文件: " + path);
@@ -266,15 +327,28 @@ class MappedFile {
       }
       data_ = static_cast<const char*>(ptr);
     }
+#endif
   }
 
   ~MappedFile() {
+#ifdef _WIN32
+    if (data_ != nullptr) {
+      ::UnmapViewOfFile(data_);
+    }
+    if (mapping_ != nullptr) {
+      ::CloseHandle(mapping_);
+    }
+    if (file_ != INVALID_HANDLE_VALUE) {
+      ::CloseHandle(file_);
+    }
+#else
     if (data_ != nullptr) {
       ::munmap(const_cast<char*>(data_), size_);
     }
     if (fd_ >= 0) {
       ::close(fd_);
     }
+#endif
   }
 
   MappedFile(const MappedFile&) = delete;
@@ -284,7 +358,12 @@ class MappedFile {
   size_t size() const { return size_; }
 
  private:
+#ifdef _WIN32
+  HANDLE file_ = INVALID_HANDLE_VALUE;
+  HANDLE mapping_ = nullptr;
+#else
   int fd_ = -1;
+#endif
   const char* data_ = nullptr;
   size_t size_ = 0;
 };
